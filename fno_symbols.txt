@@ -1,0 +1,17 @@
+# NSE F&O Custom Symbols List (Optional Override)
+# ------------------------------------------------------------------
+# By default, sabhi lines commented hain — script pehle NSE API / CSV
+# se live F&O list fetch karne ki koshish karega.
+#
+# Agar NSE GitHub runner IP ko block kare (403) aur aap full current
+# NSE F&O stock list scan karna chahein, toh niche apne symbols
+# ek line me ek (bina .NS ya -EQ ke, aur bina # ke) paste kar dein.
+#
+# Example:
+# RELIANCE
+# HDFCBANK
+# ICICIBANK
+# INFY
+# TCS
+# M&M
+# BAJAJ-AUTO
