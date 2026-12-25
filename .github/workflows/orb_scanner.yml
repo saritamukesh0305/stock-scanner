@@ -1,0 +1,72 @@
+name: ORB Bald Candle F&O Scanner
+
+on:
+  schedule:
+    # Mon-Fri, har 5 min: 03:00 UTC (08:30 IST) se 10:55 UTC (16:25 IST)
+    - cron: "*/5 3-10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Test outside market hours (latest trading day use karega)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+concurrency:
+  group: orb-bald-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore previous scan state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: orb-state-${{ github.run_id }}
+          restore-keys: |
+            orb-state-
+
+      - name: Run ORB Bald Candle scanner
+        id: scan
+        env:
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_run || 'false' }}
+          SEND_MODE: "on_change"
+          BALD_TOL: "2.0"
+          SL_BUFFER: "2.0"
+          T1_RR: "1.0"
+          T2_RR: "2.0"
+          T3_RR: "3.0"
+          ALLOW_BOTH_DIRS: "false"
+          ONE_TRADE_PER_DAY: "true"
+          USE_EOD_EXIT: "true"
+        run: python orb_bald_scanner.py
+
+      - name: Save scan state
+        if: success() && steps.scan.outputs.state_updated == 'true' && hashFiles('state.json') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: orb-state-${{ github.run_id }}
