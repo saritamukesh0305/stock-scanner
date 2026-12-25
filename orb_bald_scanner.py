@@ -23,17 +23,14 @@ import yfinance as yf
 # ── Strategy & Live Runtime Config (override via GitHub Workflow env vars) ───
 IST = ZoneInfo("Asia/Kolkata")
 
-BALD_TOL = float(os.getenv("BALD_TOL", "2.0"))            # Points tolerance (1-2 pts)
-SL_BUFFER = float(os.getenv("SL_BUFFER", "2.0"))          # Points buffer beyond entry candle
+BALD_TOL = float(os.getenv("BALD_TOL", "2.0"))            # Fixed 2.0 pts tolerance
+SL_BUFFER = float(os.getenv("SL_BUFFER", "2.0"))          # Fixed 2.0 pts SL buffer
 T1_RR = float(os.getenv("T1_RR", "1.0"))
 T2_RR = float(os.getenv("T2_RR", "2.0"))
 T3_RR = float(os.getenv("T3_RR", "3.0"))
 ALLOW_BOTH_DIRS = os.getenv("ALLOW_BOTH_DIRS", "false").lower() == "true"
 ONE_TRADE_PER_DAY = os.getenv("ONE_TRADE_PER_DAY", "true").lower() == "true"
 
-# "on_change" = alerts jab nayi Bald Watchlist, Entry, T1, T2, T3 ya SL aaye
-# "always"    = har scheduled run me email bheje
-SEND_MODE = os.getenv("SEND_MODE", "on_change").lower()
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))
@@ -49,7 +46,7 @@ ENTRY_START = dtime(9, 30)    # First breakout bar is 09:30-09:35 (confirms at 0
 ENTRY_END = dtime(14, 0)      # Last evaluated bar starts 13:55 (closes at 14:00)
 
 SCAN_START = dtime(9, 35)     # Scanner starts at 09:35 IST
-SCAN_END = dtime(14, 5)       # Small 5-min grace so 14:00 run isn't skipped if GitHub lags
+SCAN_END = dtime(14, 5)       # 5-min grace so 14:00 run isn't skipped if GitHub lags
 
 # Fallback liquid starter list (used only if fno_symbols.txt has no active symbols AND NSE blocks cloud IP)
 FALLBACK_FNO_SYMBOLS = [
@@ -159,7 +156,7 @@ def load_fno_symbols() -> tuple[list[str], str]:
         return nse_syms, "NSE live list"
 
     print(f"[WARN] Using fallback starter list ({len(FALLBACK_FNO_SYMBOLS)} symbols).")
-    return FALLBACK_FNO_SYMBOLS, "Fallback starter list (add symbols in fno_symbols.txt)"
+    return FALLBACK_FNO_SYMBOLS, "Fallback starter list"
 
 
 def extract_ticker_df(raw_df: pd.DataFrame, yf_symbol: str) -> pd.DataFrame | None:
@@ -229,10 +226,10 @@ def download_today_5m(symbols: list[str]) -> dict[str, pd.DataFrame]:
     return result
 
 
-def evaluate_symbol(
+def evaluate_entry(
     sym: str, df: pd.DataFrame, today_date: Any, now_ist: datetime
 ) -> dict[str, Any] | None:
-    # Strictly filter ONLY today's live bars
+    """Returns dict ONLY when a confirmed 5-min close ENTRY happened today (09:30-14:00 IST)."""
     day_df = df[df.index.date == today_date]
     if day_df.empty:
         return None
@@ -264,61 +261,58 @@ def evaluate_symbol(
     allow_long = is_bull_bald or (ALLOW_BOTH_DIRS and is_bear_bald)
     allow_short = is_bear_bald or (ALLOW_BOTH_DIRS and is_bull_bald)
 
-    # Evaluate ONLY 09:30-09:35 up to 13:55-14:00 closed candles (no bars after 2:00 PM)
+    # Evaluate ONLY 09:30-09:35 up to 13:55-14:00 closed candles
     post_df = closed_df[(closed_df.index.time >= ENTRY_START) & (closed_df.index.time < ENTRY_END)]
+    if post_df.empty:
+        return None
+
     latest_pool = closed_df[closed_df.index.time < ENTRY_END]
     ltp = round(float(latest_pool["Close"].iloc[-1]), 2)
-    last_bar_time = latest_pool.index[-1].strftime("%H:%M")
 
-    pos_dir = 0          # 0=flat, 1=long, -1=short
+    pos_dir = 0
     trade_dir = ""
     trade_taken = False
-    entry_price = sl = t1 = t2 = t3 = exit_price = None
-    entry_time = t1_time = t2_time = t3_time = exit_time = ""
-    t1_hit = t2_hit = t3_hit = False
-    exit_reason = ""
-    pnl_pts = 0.0
+    entry_price = sl = t1 = t2 = t3 = None
+    entry_time = ""
+    t1_hit = t2_hit = False
+    status = "OPEN"
 
     for ts, row in post_df.iterrows():
         b_high = round(float(row["High"]), 2)
         b_low = round(float(row["Low"]), 2)
         b_close = round(float(row["Close"]), 2)
-        ts_str = ts.strftime("%H:%M")
+        bar_close_time = (ts + pd.Timedelta(minutes=5)).strftime("%H:%M")
 
         if pos_dir != 0:
             if pos_dir == 1:
                 if not t1_hit and b_high >= t1:
-                    t1_hit, t1_time = True, ts_str
+                    t1_hit = True
+                    status = f"T1 HIT ({bar_close_time})"
                 if not t2_hit and b_high >= t2:
-                    t2_hit, t2_time = True, ts_str
-
+                    t2_hit = True
+                    status = f"T2 HIT ({bar_close_time})"
                 if b_high >= t3:
-                    t3_hit, t3_time = True, ts_str
-                    exit_reason, exit_price, exit_time = "T3 HIT", t3, ts_str
-                    pnl_pts = round(t3 - entry_price, 2)
+                    status = f"T3 HIT ({bar_close_time})"
                     pos_dir = 0
                 elif b_close < sl:
-                    exit_reason, exit_price, exit_time = "SL HIT", b_close, ts_str
-                    pnl_pts = round(b_close - entry_price, 2)
+                    status = f"SL HIT ({bar_close_time})"
                     pos_dir = 0
             else:
                 if not t1_hit and b_low <= t1:
-                    t1_hit, t1_time = True, ts_str
+                    t1_hit = True
+                    status = f"T1 HIT ({bar_close_time})"
                 if not t2_hit and b_low <= t2:
-                    t2_hit, t2_time = True, ts_str
-
+                    t2_hit = True
+                    status = f"T2 HIT ({bar_close_time})"
                 if b_low <= t3:
-                    t3_hit, t3_time = True, ts_str
-                    exit_reason, exit_price, exit_time = "T3 HIT", t3, ts_str
-                    pnl_pts = round(entry_price - t3, 2)
+                    status = f"T3 HIT ({bar_close_time})"
                     pos_dir = 0
                 elif b_close > sl:
-                    exit_reason, exit_price, exit_time = "SL HIT", b_close, ts_str
-                    pnl_pts = round(entry_price - b_close, 2)
+                    status = f"SL HIT ({bar_close_time})"
                     pos_dir = 0
             continue
 
-        # Entry strictly on confirmed 5m close beyond zone (09:30-13:55 bars -> closes 09:35-14:00)
+        # Confirmed 5m close beyond ORB zone
         if not ONE_TRADE_PER_DAY or not trade_taken:
             if allow_long and b_close > orb_high:
                 sl_cand = round(b_low - SL_BUFFER, 2)
@@ -328,11 +322,12 @@ def evaluate_symbol(
                     trade_dir = "LONG"
                     trade_taken = True
                     entry_price = b_close
-                    entry_time = ts_str
+                    entry_time = bar_close_time  # Candle close time (e.g. 09:35 for 09:30-09:35 bar)
                     sl = sl_cand
                     t1 = round(b_close + risk * T1_RR, 2)
                     t2 = round(b_close + risk * T2_RR, 2)
                     t3 = round(b_close + risk * T3_RR, 2)
+                    status = "OPEN"
             elif allow_short and b_close < orb_low:
                 sl_cand = round(b_high + SL_BUFFER, 2)
                 risk = sl_cand - b_close
@@ -341,63 +336,36 @@ def evaluate_symbol(
                     trade_dir = "SHORT"
                     trade_taken = True
                     entry_price = b_close
-                    entry_time = ts_str
+                    entry_time = bar_close_time
                     sl = sl_cand
                     t1 = round(b_close - risk * T1_RR, 2)
                     t2 = round(b_close - risk * T2_RR, 2)
                     t3 = round(b_close - risk * T3_RR, 2)
+                    status = "OPEN"
 
+    # Skip stocks that have NOT given a confirmed entry yet
     if not trade_taken:
-        stage = "WATCHING"
-        if ALLOW_BOTH_DIRS:
-            direction = "BOTH"
-            status_label = f"Waiting close > {orb_high} or < {orb_low}"
-        else:
-            direction = "LONG" if is_bull_bald else "SHORT"
-            status_label = f"Waiting close {'> ' + str(orb_high) if is_bull_bald else '< ' + str(orb_low)}"
-    elif pos_dir != 0:
-        stage = "ACTIVE"
-        direction = trade_dir
-        pnl_pts = round((ltp - entry_price) if pos_dir == 1 else (entry_price - ltp), 2)
-        if t2_hit:
-            status_label = f"T2 HIT ({t2_time})"
-        elif t1_hit:
-            status_label = f"T1 HIT ({t1_time})"
-        else:
-            status_label = "OPEN"
-    else:
-        stage = "CLOSED"
-        direction = trade_dir
-        status_label = f"{exit_reason} ({exit_time})"
+        return None
+
+    wick_val = top_wick if bald_type == "BALD BULL" else bot_wick
+    event_key = f"{sym}:ENTRY:{trade_dir}:{entry_time}"
 
     return {
+        "event_key": event_key,
         "symbol": sym,
-        "stage": stage,
+        "direction": trade_dir,
         "bald_type": bald_type,
-        "direction": direction,
-        "orb_high": orb_high,
-        "orb_low": orb_low,
-        "top_wick": top_wick,
-        "bot_wick": bot_wick,
-        "ltp": ltp,
-        "last_bar": last_bar_time,
         "entry": entry_price,
         "entry_time": entry_time,
         "sl": sl,
         "t1": t1,
-        "t1_hit": t1_hit,
-        "t1_time": t1_time,
         "t2": t2,
-        "t2_hit": t2_hit,
-        "t2_time": t2_time,
         "t3": t3,
-        "t3_hit": t3_hit,
-        "t3_time": t3_time,
-        "exit_reason": exit_reason,
-        "exit_price": exit_price,
-        "exit_time": exit_time,
-        "pnl_pts": pnl_pts,
-        "status": status_label,
+        "orb_low": orb_low,
+        "orb_high": orb_high,
+        "wick": wick_val,
+        "ltp": ltp,
+        "status": status,
     }
 
 
@@ -406,95 +374,27 @@ def load_state(today_date_str: str) -> dict[str, Any]:
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if data.get("date") == today_date_str:
-                data.setdefault("seen_events", [])
+                data.setdefault("seen_entries", [])
                 return data
         except Exception:
             pass
-    return {"date": today_date_str, "seen_events": []}
+    return {"date": today_date_str, "seen_entries": []}
 
 
 def save_state(state: dict[str, Any]) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-def detect_new_events(results: list[dict[str, Any]], seen: set[str]) -> list[tuple[str, str]]:
-    """Returns list of (event_key, readable_text) for watchlist, entry, T1/T2/T3 & SL."""
-    events: list[tuple[str, str]] = []
-    for r in results:
-        sym = r["symbol"]
-        if r["stage"] == "WATCHING":
-            ek = f"{sym}:WATCH:{r['bald_type']}"
-            if ek not in seen:
-                events.append((
-                    ek,
-                    f"WATCHLIST ({r['bald_type']}): {sym} | OR {r['orb_low']} - {r['orb_high']} | {r['status']}",
-                ))
-        if r["stage"] in ("ACTIVE", "CLOSED"):
-            ek = f"{sym}:ENTRY:{r['direction']}:{r['entry_time']}"
-            if ek not in seen:
-                events.append((
-                    ek,
-                    f"NEW {r['direction']} ENTRY: {sym} @ {r['entry']} ({r['entry_time']}) | "
-                    f"SL: {r['sl']} | T1: {r['t1']} | T2: {r['t2']} | T3: {r['t3']}",
-                ))
-        if r["t1_hit"]:
-            ek = f"{sym}:T1:{r['t1_time']}"
-            if ek not in seen:
-                events.append((ek, f"T1 HIT: {sym} ({r['direction']}) @ {r['t1']} ({r['t1_time']})"))
-        if r["t2_hit"]:
-            ek = f"{sym}:T2:{r['t2_time']}"
-            if ek not in seen:
-                events.append((ek, f"T2 HIT: {sym} ({r['direction']}) @ {r['t2']} ({r['t2_time']})"))
-        if r["stage"] == "CLOSED":
-            ek = f"{sym}:EXIT:{r['exit_reason']}:{r['exit_time']}"
-            if ek not in seen:
-                events.append((
-                    ek,
-                    f"{r['exit_reason']}: {sym} ({r['direction']}) @ {r['exit_price']} ({r['exit_time']}) | "
-                    f"PnL: {r['pnl_pts']:+.2f} pts",
-                ))
-    return events
-
-
-def compute_stats(closed: list[dict[str, Any]]) -> dict[str, Any]:
-    total = len(closed)
-    wins = sum(1 for r in closed if r["pnl_pts"] > 0)
-    losses = sum(1 for r in closed if r["pnl_pts"] < 0)
-    bes = total - wins - losses
-    t3_exits = sum(1 for r in closed if r["exit_reason"] == "T3 HIT")
-    sl_direct = sum(1 for r in closed if r["exit_reason"] == "SL HIT" and not r["t1_hit"] and not r["t2_hit"])
-    sl_after_t = sum(1 for r in closed if r["exit_reason"] == "SL HIT" and (r["t1_hit"] or r["t2_hit"]))
-    t1_reached = sum(1 for r in closed if r["t1_hit"])
-    t2_reached = sum(1 for r in closed if r["t2_hit"])
-    net_pts = round(sum(r["pnl_pts"] for r in closed), 2)
-    win_rate = round((wins * 100.0 / total), 1) if total > 0 else 0.0
-    return {
-        "total": total,
-        "wins": wins,
-        "losses": losses,
-        "bes": bes,
-        "t3_exits": t3_exits,
-        "sl_total": sl_direct + sl_after_t,
-        "sl_direct": sl_direct,
-        "sl_after_t": sl_after_t,
-        "t1_reached": t1_reached,
-        "t2_reached": t2_reached,
-        "net_pts": net_pts,
-        "win_rate": win_rate,
-    }
-
-
-def build_csv(results: list[dict[str, Any]]) -> bytes:
+def build_csv(new_entries: list[dict[str, Any]]) -> bytes:
     fieldnames = [
-        "symbol", "stage", "bald_type", "direction", "status",
-        "orb_high", "orb_low", "top_wick", "bot_wick",
-        "entry", "entry_time", "sl", "t1", "t1_hit", "t2", "t2_hit",
-        "t3", "t3_hit", "exit_reason", "exit_price", "exit_time", "ltp", "pnl_pts",
+        "symbol", "direction", "bald_type", "entry_time",
+        "entry", "sl", "t1", "t2", "t3",
+        "orb_low", "orb_high", "wick", "ltp", "status",
     ]
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
     writer.writeheader()
-    for r in results:
+    for r in new_entries:
         writer.writerow({k: r.get(k, "") for k in fieldnames})
     return buf.getvalue().encode("utf-8-sig")
 
@@ -503,199 +403,86 @@ def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val))
 
 
-def build_email_content(
+def build_compact_email(
     today_date: Any,
     now_ist: datetime,
-    source_label: str,
-    scanned_count: int,
-    results: list[dict[str, Any]],
-    new_event_msgs: list[str],
+    new_entries: list[dict[str, Any]],
 ) -> tuple[str, str, str]:
-    active = [r for r in results if r["stage"] == "ACTIVE"]
-    watching = [r for r in results if r["stage"] == "WATCHING"]
-    closed = [r for r in results if r["stage"] == "CLOSED"]
-    stats = compute_stats(closed)
+    count = len(new_entries)
+    if count == 1:
+        r0 = new_entries[0]
+        subject = f"ORB ENTRY: {r0['symbol']} ({r0['direction']}) @ {r0['entry']} | {now_ist.strftime('%H:%M')} IST"
+    else:
+        names = ", ".join(r["symbol"] for r in new_entries[:3])
+        extra = f" +{count - 3} more" if count > 3 else ""
+        subject = f"ORB ENTRY ({count} New): {names}{extra} | {now_ist.strftime('%H:%M')} IST"
 
-    subject = (
-        f"LIVE ORB F&O [{today_date.strftime('%d %b')}] "
-        f"{now_ist.strftime('%H:%M')} IST | "
-        f"Active: {len(active)} | Watch: {len(watching)} | Closed: {len(closed)}"
-    )
-    if new_event_msgs:
-        subject = f"Alert ({len(new_event_msgs)} New) | " + subject
-
-    be_part_txt = f" | {stats['bes']}BE" if stats["bes"] else ""
-
+    # Plain-text fallback
     lines = [
-        f"ORB Bald Candle LIVE F&O Scanner - {today_date} ({now_ist.strftime('%H:%M')} IST)",
-        "Mode: Today Only (09:35 to 14:00 IST) | No Previous-Day Backtest",
-        f"Source: {source_label} | Scanned: {scanned_count} | Setups Today: {len(results)}",
-        f"Rules: Bald Tol={BALD_TOL} pts | SL Buffer={SL_BUFFER} pts | {fmt_rr(T1_RR)} / {fmt_rr(T2_RR)} / {fmt_rr(T3_RR)}",
+        f"ORB Bald Candle - New Entries ({today_date.strftime('%d %b %Y')}, {now_ist.strftime('%H:%M')} IST)",
+        f"Rules: Fixed {BALD_TOL} pts | SL Buffer {SL_BUFFER} pts | {fmt_rr(T1_RR)}/{fmt_rr(T2_RR)}/{fmt_rr(T3_RR)}",
         "",
     ]
-    if new_event_msgs:
-        lines.append("=== NEW ALERTS (IS SCAN ME) ===")
-        lines.extend(f"- {m}" for m in new_event_msgs)
-        lines.append("")
-    if active:
-        lines.append("=== ACTIVE TRADES (TODAY) ===")
-        for r in active:
-            lines.append(
-                f"{r['symbol']} ({r['direction']}) | Entry {r['entry']} ({r['entry_time']}) | "
-                f"SL {r['sl']} | T1 {r['t1']} | T2 {r['t2']} | T3 {r['t3']} | "
-                f"Status: {r['status']} | Live PnL: {r['pnl_pts']:+.2f}"
-            )
-        lines.append("")
-    if watching:
-        lines.append("=== FIRST 15 MIN BALD WATCHLIST (TODAY) ===")
-        for r in watching:
-            lines.append(
-                f"{r['symbol']} ({r['bald_type']}) | OR {r['orb_low']} - {r['orb_high']} | "
-                f"Wicks H-C:{r['top_wick']} C-L:{r['bot_wick']} | LTP: {r['ltp']} | {r['status']}"
-            )
-        lines.append("")
-    if closed:
-        lines.append("=== CLOSED TODAY (T3 / SL) ===")
+    for r in new_entries:
         lines.append(
-            f"Closed: {stats['total']} ({stats['wins']}W | {stats['losses']}L{be_part_txt}) | "
-            f"Exits (T3|SL): {stats['t3_exits']} | {stats['sl_total']} | "
-            f"SL (No T1 | After T1+): {stats['sl_direct']} | {stats['sl_after_t']} | "
-            f"Win Rate: {stats['win_rate']}% | Net: {stats['net_pts']:+.2f} pts"
+            f"{r['symbol']} ({r['direction']}) @ {r['entry']} ({r['entry_time']}) | "
+            f"SL {r['sl']} | T1 {r['t1']} | T2 {r['t2']} | T3 {r['t3']} | "
+            f"OR {r['orb_low']}-{r['orb_high']} | Status: {r['status']}"
         )
-        for r in closed:
-            lines.append(
-                f"{r['symbol']} ({r['direction']}) | Entry {r['entry']} -> {r['exit_price']} ({r['status']}) | PnL: {r['pnl_pts']:+.2f}"
-            )
     plain_body = "\n".join(lines)
 
+    # Compact HTML (ONLY newly triggered confirmed ENTRY setups)
     th_style = (
         "padding:6px 8px;border:1px solid #cbd5e1;background:#e2e8f0;"
-        "color:#000000;font-weight:bold;text-align:left;font-size:12px;"
+        "color:#000000;font-weight:bold;text-align:left;font-size:12px;white-space:nowrap;"
     )
-    td_style = "padding:6px 8px;border:1px solid #cbd5e1;color:#111827;font-size:12px;"
+    td_style = (
+        "padding:6px 8px;border:1px solid #cbd5e1;color:#111827;"
+        "font-size:12px;white-space:nowrap;"
+    )
 
-    html_parts = [
-        "<div style='font-family:Arial,sans-serif;color:#111827;max-width:920px;'>",
-        f"<h2 style='margin:0 0 6px;'>ORB Bald Candle LIVE F&amp;O Scanner — {_esc(today_date.strftime('%a, %d %b %Y'))} ({_esc(now_ist.strftime('%H:%M'))} IST)</h2>",
-        f"<p style='margin:0 0 12px;font-size:12px;color:#374151;'>Mode: <b>Today Only (09:35–14:00 IST)</b> | Source: <b>{_esc(source_label)}</b> | Scanned: <b>{scanned_count}</b> | Bald Tol: <b>{BALD_TOL} pts</b> | SL Buffer: <b>{SL_BUFFER} pts</b> | Targets: <b>{fmt_rr(T1_RR)} / {fmt_rr(T2_RR)} / {fmt_rr(T3_RR)}</b></p>",
-    ]
-
-    if new_event_msgs:
-        html_parts.append("<div style='background:#fef9c3;border:1px solid #eab308;padding:10px;border-radius:6px;margin-bottom:14px;'>")
-        html_parts.append("<b style='color:#000000;'>New Alerts (Is Scan Me):</b><ul style='margin:6px 0 0;padding-left:18px;font-size:12px;'>")
-        for m in new_event_msgs:
-            html_parts.append(f"<li><b>{_esc(m)}</b></li>")
-        html_parts.append("</ul></div>")
-
-    if stats["total"] > 0:
-        pnl_bg = "#bbf7d0" if stats["net_pts"] >= 0 else "#fecaca"
-        t1_pct = round(stats["t1_reached"] * 100 / stats["total"])
-        t2_pct = round(stats["t2_reached"] * 100 / stats["total"])
-        t3_pct = round(stats["t3_exits"] * 100 / stats["total"])
-        closed_summary = f"{stats['total']} ({stats['wins']}W | {stats['losses']}L{be_part_txt})"
-        html_parts.append(
-            f"<table style='border-collapse:collapse;margin-bottom:14px;width:100%;'>"
+    rows_html = []
+    for r in new_entries:
+        dir_bg = "#ccfbf1" if r["direction"] == "LONG" else "#fee2e2"
+        rows_html.append(
             f"<tr>"
-            f"<th style='{th_style}'>Closed Today</th>"
-            f"<th style='{th_style}'>Exits (T3 | SL)</th>"
-            f"<th style='{th_style}'>SL (No T1 | After T1+)</th>"
-            f"<th style='{th_style}'>Reached T1 / T2 / T3</th>"
-            f"<th style='{th_style}'>Win Rate</th>"
-            f"<th style='{th_style}'>Net Points</th>"
-            f"</tr><tr>"
-            f"<td style='{td_style}'><b>{closed_summary}</b></td>"
-            f"<td style='{td_style}'>{stats['t3_exits']} | {stats['sl_total']}</td>"
-            f"<td style='{td_style}'>{stats['sl_direct']} | {stats['sl_after_t']}</td>"
-            f"<td style='{td_style}'>{stats['t1_reached']} ({t1_pct}%) / {stats['t2_reached']} ({t2_pct}%) / {stats['t3_exits']} ({t3_pct}%)</td>"
-            f"<td style='{td_style}'><b>{stats['win_rate']}%</b></td>"
-            f"<td style='{td_style};background:{pnl_bg};color:#000000;'><b>{stats['net_pts']:+.2f} pts</b></td>"
-            f"</tr></table>"
+            f"<td style='{td_style}'><b>{_esc(r['symbol'])}</b></td>"
+            f"<td style='{td_style};background:{dir_bg};color:#000000;'><b>{_esc(r['direction'])}</b></td>"
+            f"<td style='{td_style};background:#90caf9;color:#000000;'><b>{r['entry']}</b> ({_esc(r['entry_time'])})</td>"
+            f"<td style='{td_style};background:#ffcdd2;color:#000000;'><b>{r['sl']}</b></td>"
+            f"<td style='{td_style};background:#c8e6c9;color:#000000;'><b>{r['t1']}</b></td>"
+            f"<td style='{td_style};background:#a5d6a7;color:#000000;'><b>{r['t2']}</b></td>"
+            f"<td style='{td_style};background:#81c784;color:#000000;'><b>{r['t3']}</b></td>"
+            f"<td style='{td_style}'>{r['orb_low']}–{r['orb_high']}</td>"
+            f"<td style='{td_style}'>{r['wick']} pts</td>"
+            f"<td style='{td_style}'><b>{_esc(r['status'])}</b></td>"
+            f"</tr>"
         )
 
-    html_parts.append(f"<h3 style='margin:12px 0 6px;'>Active Trades Today ({len(active)})</h3>")
-    if active:
-        html_parts.append(
-            f"<table style='border-collapse:collapse;width:100%;margin-bottom:14px;'>"
-            f"<tr><th style='{th_style}'>Stock</th><th style='{th_style}'>Dir</th><th style='{th_style}'>ENTRY</th>"
-            f"<th style='{th_style}'>SL</th><th style='{th_style}'>T1</th><th style='{th_style}'>T2</th>"
-            f"<th style='{th_style}'>T3</th><th style='{th_style}'>LTP</th><th style='{th_style}'>Status</th><th style='{th_style}'>Live PnL</th></tr>"
-        )
-        for r in active:
-            t1_bg = "#69f0ae" if r["t1_hit"] else "#c8e6c9"
-            t2_bg = "#69f0ae" if r["t2_hit"] else "#a5d6a7"
-            pnl_bg = "#bbf7d0" if r["pnl_pts"] >= 0 else "#fecaca"
-            t1_mark = " &#10003;" if r["t1_hit"] else ""
-            t2_mark = " &#10003;" if r["t2_hit"] else ""
-            html_parts.append(
-                f"<tr>"
-                f"<td style='{td_style}'><b>{_esc(r['symbol'])}</b></td>"
-                f"<td style='{td_style}'><b>{_esc(r['direction'])}</b></td>"
-                f"<td style='{td_style};background:#90caf9;color:#000000;'><b>{r['entry']}</b><br><span style='font-size:10px;'>{_esc(r['entry_time'])}</span></td>"
-                f"<td style='{td_style};background:#ffcdd2;color:#000000;'><b>{r['sl']}</b></td>"
-                f"<td style='{td_style};background:{t1_bg};color:#000000;'><b>{r['t1']}</b>{t1_mark}</td>"
-                f"<td style='{td_style};background:{t2_bg};color:#000000;'><b>{r['t2']}</b>{t2_mark}</td>"
-                f"<td style='{td_style};background:#81c784;color:#000000;'><b>{r['t3']}</b></td>"
-                f"<td style='{td_style}'>{r['ltp']}</td>"
-                f"<td style='{td_style}'><b>{_esc(r['status'])}</b></td>"
-                f"<td style='{td_style};background:{pnl_bg};color:#000000;'><b>{r['pnl_pts']:+.2f}</b></td>"
-                f"</tr>"
-            )
-        html_parts.append("</table>")
-    else:
-        html_parts.append("<p style='font-size:12px;color:#6b7280;'>Abhi tak koi active breakout trade nahi bana hai.</p>")
-
-    html_parts.append(f"<h3 style='margin:12px 0 6px;'>First 15 Min Bald Watchlist ({len(watching)})</h3>")
-    if watching:
-        html_parts.append(
-            f"<table style='border-collapse:collapse;width:100%;margin-bottom:14px;'>"
-            f"<tr><th style='{th_style}'>Stock</th><th style='{th_style}'>Bald Type</th><th style='{th_style}'>OR Low</th>"
-            f"<th style='{th_style}'>OR High</th><th style='{th_style}'>H-C / C-L</th><th style='{th_style}'>LTP</th><th style='{th_style}'>Trigger</th></tr>"
-        )
-        for r in watching:
-            b_bg = "#ccfbf1" if r["bald_type"] == "BALD BULL" else "#fee2e2"
-            html_parts.append(
-                f"<tr>"
-                f"<td style='{td_style}'><b>{_esc(r['symbol'])}</b></td>"
-                f"<td style='{td_style};background:{b_bg};color:#000000;'><b>{_esc(r['bald_type'])}</b></td>"
-                f"<td style='{td_style}'>{r['orb_low']}</td>"
-                f"<td style='{td_style}'>{r['orb_high']}</td>"
-                f"<td style='{td_style}'>{r['top_wick']} / {r['bot_wick']}</td>"
-                f"<td style='{td_style}'>{r['ltp']}</td>"
-                f"<td style='{td_style}'>{_esc(r['status'])}</td>"
-                f"</tr>"
-            )
-        html_parts.append("</table>")
-    else:
-        html_parts.append("<p style='font-size:12px;color:#6b7280;'>Abhi koi pending Bald Candle watchlist stock nahi hai.</p>")
-
-    if closed:
-        html_parts.append(f"<h3 style='margin:12px 0 6px;'>Closed Today ({len(closed)})</h3>")
-        html_parts.append(
-            f"<table style='border-collapse:collapse;width:100%;margin-bottom:14px;'>"
-            f"<tr><th style='{th_style}'>Stock</th><th style='{th_style}'>Dir</th><th style='{th_style}'>Entry</th>"
-            f"<th style='{th_style}'>SL</th><th style='{th_style}'>Exit</th><th style='{th_style}'>Status</th><th style='{th_style}'>PnL Pts</th></tr>"
-        )
-        for r in closed:
-            st_bg = "#69f0ae" if r["exit_reason"] == "T3 HIT" else "#ff8a80"
-            html_parts.append(
-                f"<tr>"
-                f"<td style='{td_style}'><b>{_esc(r['symbol'])}</b></td>"
-                f"<td style='{td_style}'>{_esc(r['direction'])}</td>"
-                f"<td style='{td_style}'>{r['entry']} ({_esc(r['entry_time'])})</td>"
-                f"<td style='{td_style}'>{r['sl']}</td>"
-                f"<td style='{td_style}'>{r['exit_price']}</td>"
-                f"<td style='{td_style};background:{st_bg};color:#000000;'><b>{_esc(r['status'])}</b></td>"
-                f"<td style='{td_style}'><b>{r['pnl_pts']:+.2f}</b></td>"
-                f"</tr>"
-            )
-        html_parts.append("</table>")
-
-    html_parts.append(
-        "<p style='font-size:11px;color:#6b7280;margin-top:10px;'>"
-        "Sirf aaj ke live market session (09:35–14:00 IST) ka data hai. "
-        "Orders lene se pehle broker chart par levels verify karein. CSV attached hai.</p></div>"
+    html_body = (
+        "<div style='font-family:Arial,sans-serif;color:#111827;max-width:920px;'>"
+        f"<h3 style='margin:0 0 4px;'>ORB Bald Candle — {count} New Confirmed {'Entry' if count == 1 else 'Entries'} ({_esc(now_ist.strftime('%H:%M'))} IST)</h3>"
+        f"<p style='margin:0 0 10px;font-size:12px;color:#374151;'>{_esc(today_date.strftime('%a, %d %b %Y'))} | Tol: <b>{BALD_TOL} pts</b> | SL Buf: <b>{SL_BUFFER} pts</b> | Targets: <b>{fmt_rr(T1_RR)} / {fmt_rr(T2_RR)} / {fmt_rr(T3_RR)}</b></p>"
+        "<table style='border-collapse:collapse;width:100%;'>"
+        f"<tr>"
+        f"<th style='{th_style}'>Stock</th>"
+        f"<th style='{th_style}'>Dir</th>"
+        f"<th style='{th_style}'>ENTRY</th>"
+        f"<th style='{th_style}'>SL</th>"
+        f"<th style='{th_style}'>T1 ({fmt_rr(T1_RR)})</th>"
+        f"<th style='{th_style}'>T2 ({fmt_rr(T2_RR)})</th>"
+        f"<th style='{th_style}'>T3 ({fmt_rr(T3_RR)})</th>"
+        f"<th style='{th_style}'>15m Zone</th>"
+        f"<th style='{th_style}'>Wick</th>"
+        f"<th style='{th_style}'>Status</th>"
+        f"</tr>"
+        + "".join(rows_html)
+        + "</table>"
+        "<p style='font-size:11px;color:#6b7280;margin:8px 0 0;'>"
+        "Sirf is scan me trigger hue naye confirmed 5-min close entries dikhaye gaye hain. "
+        "Order lene se pehle broker chart par levels confirm karein.</p></div>"
     )
-    return subject, plain_body, "".join(html_parts)
+    return subject, plain_body, html_body
 
 
 def send_email(subject: str, plain_body: str, html_body: str, csv_bytes: bytes, csv_filename: str) -> None:
@@ -706,7 +493,7 @@ def send_email(subject: str, plain_body: str, html_body: str, csv_bytes: bytes, 
     if not sender or not app_password or not receiver_raw:
         print(plain_body)
         raise RuntimeError(
-            "Missing email secrets! Set SENDER_EMAIL, EMAIL_APP_PASSWORD, and RECEIVER_EMAIL (or use DRY_RUN=true)."
+            "Missing email secrets! Set SENDER_EMAIL, EMAIL_APP_PASSWORD, and RECEIVER_EMAIL."
         )
 
     receivers = [e.strip() for e in receiver_raw.split(",") if e.strip()]
@@ -731,21 +518,21 @@ def send_email(subject: str, plain_body: str, html_body: str, csv_bytes: bytes, 
         server.login(sender, app_password)
         server.sendmail(sender, receivers, msg.as_string())
 
-    print(f"[INFO] Email sent successfully to {receivers}: {subject}")
+    print(f"[INFO] Compact email sent to {receivers}: {subject}")
 
 
 def main() -> None:
     now_ist = datetime.now(IST)
     today_date = now_ist.date()
     print(
-        f"[INFO] Live ORB Scanner check at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} "
-        f"(Window: 09:35-14:00 IST, Today Only)"
+        f"[INFO] Live ORB Entry-Only check at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} "
+        f"(09:35-14:00 IST | Fixed {BALD_TOL} pts)"
     )
     write_github_output("state_updated", "false")
 
     # Strict Weekday + Live Window Guard (NO previous-day fallback)
     if now_ist.weekday() >= 5:
-        print("[INFO] Weekend detected. Sirf live market days (Mon-Fri) par run hoga. Exiting.")
+        print("[INFO] Weekend detected. Exiting without email.")
         return
     if not (SCAN_START <= now_ist.time() <= SCAN_END):
         print("[INFO] Outside live window (09:35-14:00 IST). Exiting without email.")
@@ -757,48 +544,34 @@ def main() -> None:
         print("[INFO] Abhi koi market data nahi mila. Exiting.")
         return
 
-    # Strict same-day check (blocks NSE holidays even if yfinance returns yesterday's 1d bars)
     has_today = any((df.index.date == today_date).any() for df in all_data.values())
     if not has_today:
-        print(f"[INFO] Aaj ({today_date}) ka koi live bar nahi mila (holiday ya delay). Purana data skip kar rahe hain.")
+        print(f"[INFO] Aaj ({today_date}) ka koi live bar nahi mila (holiday ya delay). Exiting.")
         return
-
-    print(f"[INFO] Scanning TODAY only: {today_date}")
-
-    results: list[dict[str, Any]] = []
-    for sym, df in all_data.items():
-        res = evaluate_symbol(sym, df, today_date, now_ist)
-        if res is not None:
-            results.append(res)
-
-    stage_order = {"ACTIVE": 0, "WATCHING": 1, "CLOSED": 2}
-    results.sort(key=lambda r: (stage_order.get(r["stage"], 9), r["symbol"]))
-    print(f"[INFO] Bald Candle setups today: {len(results)}")
 
     today_str = today_date.isoformat()
     state = load_state(today_str)
-    seen_set = set(state.get("seen_events", []))
-    new_events = detect_new_events(results, seen_set)
-    new_event_msgs = [msg for _, msg in new_events]
+    seen_entries = set(state.get("seen_entries", []))
 
-    should_send = DRY_RUN or (SEND_MODE == "always") or bool(new_events)
-    if not should_send:
-        print("[INFO] Is scan me koi naya setup/event nahi mila. Skipping email.")
+    new_entries: list[dict[str, Any]] = []
+    for sym, df in all_data.items():
+        res = evaluate_entry(sym, df, today_date, now_ist)
+        if res is not None and res["event_key"] not in seen_entries:
+            new_entries.append(res)
+
+    if not new_entries:
+        print(f"[INFO] No new confirmed entries found (Source: {source_label}). Skipping email.")
         return
 
-    subject, plain_body, html_body = build_email_content(
-        today_date=today_date,
-        now_ist=now_ist,
-        source_label=source_label,
-        scanned_count=len(all_data),
-        results=results,
-        new_event_msgs=new_event_msgs,
-    )
-    csv_bytes = build_csv(results)
-    csv_name = f"orb_bald_{today_str}.csv"
+    new_entries.sort(key=lambda r: (r["entry_time"], r["symbol"]))
+    print(f"[INFO] New confirmed entries found: {len(new_entries)}")
+
+    subject, plain_body, html_body = build_compact_email(today_date, now_ist, new_entries)
+    csv_bytes = build_csv(new_entries)
+    csv_name = f"orb_entries_{today_str}_{now_ist.strftime('%H%M')}.csv"
 
     if DRY_RUN:
-        html_name = f"orb_report_{today_str}.html"
+        html_name = f"orb_entries_{today_str}_{now_ist.strftime('%H%M')}.html"
         Path(csv_name).write_bytes(csv_bytes)
         Path(html_name).write_text(html_body, encoding="utf-8")
         print(plain_body)
@@ -807,12 +580,11 @@ def main() -> None:
 
     send_email(subject, plain_body, html_body, csv_bytes, csv_name)
 
-    if new_events:
-        for ek, _ in new_events:
-            seen_set.add(ek)
-        state["seen_events"] = sorted(seen_set)
-        save_state(state)
-        write_github_output("state_updated", "true")
+    for r in new_entries:
+        seen_entries.add(r["event_key"])
+    state["seen_entries"] = sorted(seen_entries)
+    save_state(state)
+    write_github_output("state_updated", "true")
 
 
 if __name__ == "__main__":
