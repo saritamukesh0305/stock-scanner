@@ -2,18 +2,11 @@ name: ORB Bald Candle F&O Scanner
 
 on:
   schedule:
-    # Mon-Fri, har 5 min: 03:00 UTC (08:30 IST) se 10:55 UTC (16:25 IST)
-    - cron: "*/5 3-10 * * 1-5"
+    # Mon-Fri LIVE Window: 09:35 IST se 14:00 IST (UTC = IST - 5:30)
+    - cron: "5-55/5 4 * * 1-5"    # 09:35 - 10:25 IST
+    - cron: "*/5 5-7 * * 1-5"     # 10:30 - 13:25 IST
+    - cron: "0-30/5 8 * * 1-5"    # 13:30 - 14:00 IST
   workflow_dispatch:
-    inputs:
-      force_run:
-        description: "Test outside market hours (latest trading day use karega)"
-        required: false
-        default: "true"
-        type: choice
-        options:
-          - "true"
-          - "false"
 
 concurrency:
   group: orb-bald-scanner
@@ -51,7 +44,6 @@ jobs:
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_run || 'false' }}
           SEND_MODE: "on_change"
           BALD_TOL: "2.0"
           SL_BUFFER: "2.0"
@@ -60,7 +52,6 @@ jobs:
           T3_RR: "3.0"
           ALLOW_BOTH_DIRS: "false"
           ONE_TRADE_PER_DAY: "true"
-          USE_EOD_EXIT: "true"
         run: python orb_bald_scanner.py
 
       - name: Save scan state
